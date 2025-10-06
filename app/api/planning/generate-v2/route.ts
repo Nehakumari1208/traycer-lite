@@ -1,0 +1,617 @@
+// Enhanced Planning API using Mastra Agent Orchestration
+import { NextResponse } from 'next/server';
+import { mastra, getWorkflow } from '../../../lib/mastra';
+import { processThinkingResponse } from '../../../lib/mastra/llmProvider';
+import { IntelligentPlan, PlanStep } from '../../../../types/planning';
+import { getCachedPlanningConfig, type PlanningMode } from '../../../lib/config/llm.config';
+
+interface PlanGenerationRequest {
+  title: string;
+  description: string;
+  context?: string;
+  existingFiles?: string[];
+  requirements?: string[];
+  useAgents?: boolean; // Allow switching between old and new system
+  planningMode?: PlanningMode; // Override planning mode
+  repository?: {
+    type: 'github' | 'local';
+    url?: string;
+    path?: string;
+    name?: string;
+  };
+}
+
+export async function POST(request: Request) {
+  let body: PlanGenerationRequest;
+  
+  try {
+    body = await request.json();
+  } catch {
+    return NextResponse.json(
+      { error: 'Invalid JSON in request body' },
+      { status: 400 }
+    );
+  }
+
+  const planningConfig = getCachedPlanningConfig();
+  const { 
+    title, 
+    description, 
+    context = 'general', 
+    existingFiles = [], 
+    requirements = [], 
+    useAgents = true,
+    planningMode = planningConfig.mode // Use environment config or request override
+  } = body;
+
+  if (!title || !description) {
+    return NextResponse.json(
+      { error: 'Title and description are required' },
+      { status: 400 }
+    );
+  }
+
+  console.log(`🎯 Planning Mode: ${planningMode}`);
+  console.log('🤖 Generating AI plan using Mastra agents for:', title);
+
+  try {
+    // Quick mode: Generate simple plan without full agent workflow
+    if (planningMode === 'quick') {
+      console.log('⚡ Using quick planning mode');
+      const quickPlan = await generateQuickPlan(title, description, context, requirements);
+      return NextResponse.json(quickPlan);
+    }
+    
+    // Standard/Comprehensive mode: Use optimized workflow
+    const workflowName = planningConfig.enableParallelAgents 
+      ? 'optimizedPlanGenerationWorkflow' 
+      : 'planGenerationWorkflow';
+    
+    const planGenerationWorkflow = getWorkflow(workflowName);
+    
+    if (!planGenerationWorkflow) {
+      throw new Error(`${workflowName} not found`);
+    }
+
+    // Create a workflow run with mode-specific settings
+    const run = await planGenerationWorkflow.createRunAsync();
+    
+    // Execute the workflow with input data
+    console.log(`🔄 Starting ${planningMode} workflow execution...`);
+    const startTime = Date.now();
+    
+    // Set timeout based on mode
+    const timeout = planningMode === 'comprehensive' ? 600000 : 180000; // 10 min vs 3 min
+    
+    const result = await Promise.race([
+      run.start({
+        inputData: {
+          title,
+          description,
+          context,
+          existingFiles,
+          requirements,
+          planningMode, // Pass mode to workflow
+        },
+      }),
+      new Promise((_, reject) => 
+        setTimeout(() => reject(new Error('Workflow timeout')), timeout)
+      )
+    ]);
+
+    const duration = Date.now() - startTime;
+    console.log(`⏱️ Workflow completed in ${duration}ms`);
+
+    // Extract the plan from workflow result
+    const workflowOutput = (result as any).result;
+    
+    if (!workflowOutput?.plan) {
+      throw new Error('Workflow did not produce a valid plan');
+    }
+
+    // Transform workflow output to match IntelligentPlan interface
+    const intelligentPlan = transformToIntelligentPlan(
+      workflowOutput.plan,
+      workflowOutput.metadata
+    );
+
+    console.log('✅ Generated intelligent plan with', intelligentPlan.steps.length, 'steps');
+    console.log('🤖 Agents used:', workflowOutput.metadata.agents.join(', '));
+    console.log('📊 Confidence level:', workflowOutput.metadata.confidence);
+
+    return NextResponse.json(intelligentPlan);
+
+  } catch (error) {
+    console.error('❌ Agent-based plan generation failed:', error);
+    
+    // Fallback to a basic plan
+    const fallbackPlan = createFallbackPlan(title, description);
+    return NextResponse.json({
+      ...fallbackPlan,
+      warning: 'Generated using fallback system due to agent orchestration error',
+    });
+  }
+}
+
+function transformToIntelligentPlan(workflowPlan: any, metadata: any): IntelligentPlan {
+  const now = new Date();
+  
+  // Transform workflow steps to PlanStep format
+  const steps: PlanStep[] = workflowPlan.steps.map((step: any, index: number) => ({
+    id: step.id || `step-${Date.now()}-${index}`,
+    title: step.title,
+    description: step.description,
+    type: mapStepType(step.type),
+    priority: step.priority as PlanStep['priority'],
+    status: 'pending' as const,
+    files: [],
+    dependencies: step.dependencies || [],
+    blocks: [],
+    estimatedTime: step.estimatedTime || 120,
+    complexity: step.complexity || 5,
+    riskLevel: step.riskLevel as PlanStep['riskLevel'],
+    tags: [step.type],
+    reasoning: `Generated by ${metadata.agents.join(', ')}`,
+    alternatives: [],
+    prerequisites: step.dependencies || [],
+    createdAt: now,
+    updatedAt: now,
+  }));
+
+  // Create phases from workflow data
+  const phases = workflowPlan.phases || organizePhasesFromSteps(steps);
+
+  return {
+    id: workflowPlan.id || `plan-${Date.now()}`,
+    title: workflowPlan.title,
+    description: workflowPlan.description,
+    steps,
+    phases,
+    originalRequest: workflowPlan.description,
+    codebaseAnalysis: {
+      projectType: workflowPlan.architecture?.style || 'monolithic',
+      frameworks: Object.values(workflowPlan.architecture?.stack || {}).flat() as string[],
+      architecture: workflowPlan.architecture?.style || 'component-based',
+      complexity: workflowPlan.metrics?.complexity || 5,
+      qualityScore: metadata.confidence * 10 || 7,
+    },
+    impactAnalysis: {
+      affectedFiles: [],
+      riskLevel: workflowPlan.metrics?.riskLevel || 'medium',
+      testingRequired: true,
+      deploymentImpact: false,
+    },
+    estimatedTotalTime: workflowPlan.metrics?.totalTime || calculateTotalTime(steps),
+    totalComplexity: calculateAverageComplexity(steps),
+    overallRisk: workflowPlan.metrics?.riskLevel || 'medium',
+    aiContext: {
+      model: 'mastra-multi-agent',
+      temperature: 0.7,
+      promptTokens: 0,
+      completionTokens: 0,
+      generationTime: Date.now(),
+      agents: metadata.agents,
+      confidence: metadata.confidence,
+    },
+    exportFormats: {
+      cursor: true,
+      claudeCode: true,
+      windsurf: true,
+      markdown: true,
+      json: true,
+    },
+    collaborators: [],
+    comments: [],
+    status: 'draft',
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function mapStepType(type: string): PlanStep['type'] {
+  const typeMap: Record<string, PlanStep['type']> = {
+    'create': 'create',
+    'modify': 'modify',
+    'delete': 'delete',
+    'refactor': 'refactor',
+    'test': 'test',
+    'testing': 'test',
+    'document': 'document',
+    'documentation': 'document',
+    'analysis': 'document',
+    'design': 'document',
+    'implementation': 'create',
+    'setup': 'create',
+    'configuration': 'modify',
+  };
+  
+  return typeMap[type.toLowerCase()] || 'modify';
+}
+
+function calculateTotalTime(steps: PlanStep[]): number {
+  return steps.reduce((total, step) => total + step.estimatedTime, 0);
+}
+
+function calculateAverageComplexity(steps: PlanStep[]): number {
+  if (steps.length === 0) return 5;
+  const total = steps.reduce((sum, step) => sum + step.complexity, 0);
+  return Math.round((total / steps.length) * 10) / 10;
+}
+
+function organizePhasesFromSteps(steps: PlanStep[]) {
+  const phases = [];
+  
+  // Group steps by type patterns
+  const setupSteps = steps.filter(s => 
+    s.type === 'create' && s.title.toLowerCase().includes('setup')
+  ).map(s => s.id);
+  
+  const analysisSteps = steps.filter(s => 
+    s.type === 'document' && (
+      s.title.toLowerCase().includes('analysis') ||
+      s.title.toLowerCase().includes('requirement')
+    )
+  ).map(s => s.id);
+  
+  const designSteps = steps.filter(s => 
+    s.type === 'document' && (
+      s.title.toLowerCase().includes('design') ||
+      s.title.toLowerCase().includes('architect')
+    )
+  ).map(s => s.id);
+  
+  const implementationSteps = steps.filter(s => 
+    ['create', 'modify', 'refactor'].includes(s.type) &&
+    !s.title.toLowerCase().includes('setup')
+  ).map(s => s.id);
+  
+  const testingSteps = steps.filter(s => s.type === 'test').map(s => s.id);
+  
+  const documentationSteps = steps.filter(s => 
+    s.type === 'document' &&
+    !s.title.toLowerCase().includes('analysis') &&
+    !s.title.toLowerCase().includes('requirement') &&
+    !s.title.toLowerCase().includes('design') &&
+    !s.title.toLowerCase().includes('architect')
+  ).map(s => s.id);
+  
+  // Create phases based on available steps
+  if (analysisSteps.length > 0) {
+    phases.push({
+      name: 'Analysis & Planning',
+      description: 'Understand requirements and plan approach',
+      steps: analysisSteps,
+    });
+  }
+  
+  if (designSteps.length > 0) {
+    phases.push({
+      name: 'Design & Architecture',
+      description: 'Design system architecture and technical approach',
+      steps: designSteps,
+    });
+  }
+  
+  if (setupSteps.length > 0) {
+    phases.push({
+      name: 'Setup & Configuration',
+      description: 'Initial setup and configuration',
+      steps: setupSteps,
+    });
+  }
+  
+  if (implementationSteps.length > 0) {
+    phases.push({
+      name: 'Implementation',
+      description: 'Core development work',
+      steps: implementationSteps,
+    });
+  }
+  
+  if (testingSteps.length > 0) {
+    phases.push({
+      name: 'Testing & Validation',
+      description: 'Ensure quality and prevent regressions',
+      steps: testingSteps,
+    });
+  }
+  
+  if (documentationSteps.length > 0) {
+    phases.push({
+      name: 'Documentation',
+      description: 'Document changes and decisions',
+      steps: documentationSteps,
+    });
+  }
+  
+  return phases;
+}
+
+// Quick plan generation for fast response times
+async function generateQuickPlan(
+  title: string, 
+  description: string, 
+  context: string,
+  requirements: string[]
+): Promise<IntelligentPlan> {
+  const now = new Date();
+  const baseId = Date.now();
+  
+  // Use the LLM client directly for a single quick generation
+  const { getLLMClient } = await import('../../../lib/ai/llmClient');
+  const llmClient = getLLMClient();
+  
+  try {
+    // Generate a quick plan with minimal context
+    const response = await llmClient.generatePlan(
+      `${title}: ${description}`,
+      context.substring(0, 500), // Limit context
+      [], // No code examples for quick mode
+      undefined, // No architecture info
+      'quick' // Force quick mode
+    );
+    
+    // Parse the response into steps
+    const steps = parseQuickPlanResponse(response.content, baseId);
+    
+    return {
+      id: `plan-${baseId}`,
+      title,
+      description,
+      steps,
+      phases: organizePhasesFromSteps(steps),
+      originalRequest: description,
+      codebaseAnalysis: {
+        projectType: 'general',
+        frameworks: ['TypeScript'],
+        architecture: 'component-based',
+        complexity: 3,
+        qualityScore: 7,
+      },
+      impactAnalysis: {
+        affectedFiles: [],
+        riskLevel: 'low',
+        testingRequired: true,
+        deploymentImpact: false,
+      },
+      estimatedTotalTime: steps.reduce((sum, s) => sum + s.estimatedTime, 0),
+      totalComplexity: 3,
+      overallRisk: 'low',
+      aiContext: {
+        model: 'quick-plan',
+        temperature: 0.7,
+        promptTokens: 0,
+        completionTokens: 0,
+        generationTime: Date.now() - baseId,
+      },
+      exportFormats: {
+        cursor: true,
+        claudeCode: true,
+        windsurf: true,
+        markdown: true,
+        json: true,
+      },
+      collaborators: [],
+      comments: [],
+      status: 'draft',
+      createdAt: now,
+      updatedAt: now,
+    };
+  } catch (error) {
+    console.error('Quick plan generation failed:', error);
+    // Return minimal fallback
+    return createFallbackPlan(title, description);
+  }
+}
+
+// Parse quick LLM response into plan steps
+function parseQuickPlanResponse(content: string, baseId: number): PlanStep[] {
+  const now = new Date();
+  const steps: PlanStep[] = [];
+  
+  // Try to extract numbered steps from the response
+  const lines = content.split('\n').filter(line => line.trim());
+  let stepIndex = 0;
+  
+  for (const line of lines) {
+    // Look for numbered items or bullet points
+    if (/^(\d+\.|[-*•])\s/.test(line.trim())) {
+      const stepText = line.replace(/^(\d+\.|[-*•])\s+/, '').trim();
+      if (stepText.length > 5) { // Ignore very short lines
+        stepIndex++;
+        
+        // Extract file mentions
+        const fileMatch = stepText.match(/(?:file|create|modify|update)\s+([^\s,]+)/i);
+        const files = fileMatch ? [fileMatch[1]] : [];
+        
+        // Determine step type
+        let type: PlanStep['type'] = 'modify';
+        if (/create|add|new/i.test(stepText)) type = 'create';
+        else if (/test/i.test(stepText)) type = 'test';
+        else if (/document/i.test(stepText)) type = 'document';
+        else if (/refactor/i.test(stepText)) type = 'refactor';
+        
+        steps.push({
+          id: `step-${baseId}-${stepIndex}`,
+          title: stepText.substring(0, 100),
+          description: stepText,
+          type,
+          status: 'pending',
+          priority: stepIndex <= 2 ? 'high' : 'medium',
+          files,
+          dependencies: stepIndex > 1 ? [`step-${baseId}-${stepIndex - 1}`] : [],
+          blocks: [],
+          estimatedTime: 60, // 1 hour default for quick plans
+          complexity: 3,
+          riskLevel: 'low',
+          tags: [type],
+          reasoning: 'Quick plan step',
+          alternatives: [],
+          prerequisites: [],
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+  }
+  
+  // If no steps were parsed, create basic ones
+  if (steps.length === 0) {
+    return [
+      {
+        id: `step-${baseId}-1`,
+        title: 'Analysis',
+        description: 'Analyze requirements and existing code',
+        type: 'document',
+        status: 'pending',
+        priority: 'high',
+        files: [],
+        dependencies: [],
+        blocks: [],
+        estimatedTime: 30,
+        complexity: 2,
+        riskLevel: 'low',
+        tags: ['analysis'],
+        reasoning: 'Understanding requirements',
+        alternatives: [],
+        prerequisites: [],
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: `step-${baseId}-2`,
+        title: 'Implementation',
+        description: 'Implement the main functionality',
+        type: 'create',
+        status: 'pending',
+        priority: 'high',
+        files: [],
+        dependencies: [`step-${baseId}-1`],
+        blocks: [],
+        estimatedTime: 120,
+        complexity: 5,
+        riskLevel: 'medium',
+        tags: ['implementation'],
+        reasoning: 'Core implementation',
+        alternatives: [],
+        prerequisites: [],
+        createdAt: now,
+        updatedAt: now,
+      },
+    ];
+  }
+  
+  return steps;
+}
+
+function createFallbackPlan(title: string, description: string): IntelligentPlan {
+  const now = new Date();
+  const baseId = Date.now();
+  
+  const steps: PlanStep[] = [
+    {
+      id: `step-${baseId}-1`,
+      title: 'Requirements Analysis',
+      description: `Analyze requirements for: ${title}`,
+      type: 'document',
+      status: 'pending',
+      priority: 'high',
+      files: [],
+      dependencies: [],
+      blocks: [],
+      estimatedTime: 120,
+      complexity: 3,
+      riskLevel: 'low',
+      tags: ['analysis'],
+      reasoning: 'Understanding requirements is essential',
+      alternatives: [],
+      prerequisites: [],
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: `step-${baseId}-2`,
+      title: 'Implementation',
+      description: 'Implement the core functionality',
+      type: 'create',
+      status: 'pending',
+      priority: 'medium',
+      files: [],
+      dependencies: [`step-${baseId}-1`],
+      blocks: [],
+      estimatedTime: 480,
+      complexity: 7,
+      riskLevel: 'medium',
+      tags: ['implementation'],
+      reasoning: 'Core implementation phase',
+      alternatives: [],
+      prerequisites: ['Requirements Analysis'],
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: `step-${baseId}-3`,
+      title: 'Testing',
+      description: 'Test the implementation',
+      type: 'test',
+      status: 'pending',
+      priority: 'medium',
+      files: [],
+      dependencies: [`step-${baseId}-2`],
+      blocks: [],
+      estimatedTime: 240,
+      complexity: 4,
+      riskLevel: 'low',
+      tags: ['testing'],
+      reasoning: 'Testing ensures quality',
+      alternatives: [],
+      prerequisites: ['Implementation'],
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+
+  return {
+    id: `plan-${baseId}`,
+    title,
+    description,
+    steps,
+    phases: organizePhasesFromSteps(steps),
+    originalRequest: description,
+    codebaseAnalysis: {
+      projectType: 'general',
+      frameworks: ['TypeScript'],
+      architecture: 'component-based',
+      complexity: 5,
+      qualityScore: 7,
+    },
+    impactAnalysis: {
+      affectedFiles: [],
+      riskLevel: 'medium',
+      testingRequired: true,
+      deploymentImpact: false,
+    },
+    estimatedTotalTime: 840,
+    totalComplexity: 4.7,
+    overallRisk: 'medium',
+    aiContext: {
+      model: 'fallback-system',
+      temperature: 0.7,
+      promptTokens: 0,
+      completionTokens: 0,
+      generationTime: Date.now(),
+    },
+    exportFormats: {
+      cursor: true,
+      claudeCode: true,
+      windsurf: true,
+      markdown: true,
+      json: true,
+    },
+    collaborators: [],
+    comments: [],
+    status: 'draft',
+    createdAt: now,
+    updatedAt: now,
+  };
+}
